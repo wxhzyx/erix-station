@@ -2,6 +2,7 @@
 // 依据：docs/env.md §0/§10、docs/api/portal.md §2.5（cookie 语义）。
 // COOKIE_PROFILE=dev-http 仅限本机 HTTP 联调，禁止进入部署配置。
 
+import { parseReasoningProfiles } from './agent-engine.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { oidcSettings } from './oidc.js';
@@ -194,6 +195,8 @@ export function loadConfig(env = process.env) {
     // （默认标题改由「首条用户消息截断」+ 手工改名 + 「AI 改名」按钮承担，省 token）；
     // env 显式设 ERIX_SESSION_AUTO_TITLE=1 可开回 #88 行为（代码路径保留不删）。
     // minNew = 防抖阈值：距上次自动更新至少 N 轮新用户消息才刷新（或话题漂移启发式命中）。
+    openCodeReasoningProfiles: parseReasoningProfiles(env.FDE_OPENCODE_REASONING_PROFILES ?? ''),
+    openCodePilotFdes: new Set((env.FDE_OPENCODE_PILOT_FDES ?? '').split(',').map((s) => s.trim()).filter(Boolean)),
     sessionAutoTitle: env.ERIX_SESSION_AUTO_TITLE === '1',
     sessionAutoTitleMinNew: intEnv(env, 'ERIX_SESSION_AUTO_TITLE_MIN_NEW', 3),
     maxLoginLength: intEnv(env, 'MAX_LOGIN_LENGTH', 128),

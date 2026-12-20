@@ -8,7 +8,10 @@
 # build context = runner/（deploy-contract §1：FDE_IMAGE 自构建）。
 # 层序：重且稳定的层（apt/dotnet/playwright）在前，易变代码在后——改 runner 代码不触发重装。
 
+# The embedded SDK uses Node features unavailable in 22. Keep the existing worker unchanged.
+FROM node:24.24.0-bookworm-slim AS opencode-node
 FROM node:22-slim
+COPY --from=opencode-node /usr/local/bin/node /opt/opencode/bin/node
 
 # ---- 运行时工具 + B 档语言链（issue #27；--no-install-recommends 控制体积）----
 # procps：ps/pgrep（healthcheck 与 smoke test 依赖）。

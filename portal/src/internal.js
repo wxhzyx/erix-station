@@ -122,7 +122,7 @@ export function validateTransition(from, to) {
  *  项目名/根路径快照仅为**旧 agentd** 过渡兼容（部署序 portal 先上、FDE 镜像后上，新 agentd 优先读
  *  run.cwd）。 */
 export function assembleTicket({
-  queueId, claimToken, leaseUntil, run, project, message, attempts, gitIdentity, baseDomain,
+  queueId, claimToken, leaseUntil, run, project, message, attempts, gitIdentity, baseDomain, gateway, reasoningProfiles,
 }) {
   const gitName = typeof gitIdentity?.display_name === 'string' && gitIdentity.display_name.length > 0
     ? gitIdentity.display_name
@@ -148,6 +148,9 @@ export function assembleTicket({
       task: message?.content ?? '',
       message_id: message?.id ?? null,
       model: run.model ?? null,
+      ...(run.agent_engine === 'opencode' ? { agent_engine: 'opencode', model_gateway: gateway,
+        agent_reasoning: run.agent_reasoning ?? 'auto',
+        model_reasoning_profiles: Object.fromEntries(reasoningProfiles ?? []) } : {}),
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
       ...(gitName || gitEmail ? { git_identity: { name: gitName, email: gitEmail } } : {}),
@@ -244,7 +247,7 @@ function isTerminal(status) {
 // ---------------------------------------------------------------------------
 
 /** 单次原子认领（FOR UPDATE SKIP LOCKED，schema.sql §8 认领 SQL）。返回 ticket 或 null。 */
-async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log } = {}) {
+async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log, openCode = false, gateway, reasoningProfiles } = {}) {
   const claimToken = crypto.randomBytes(24).toString('base64url');
   const claimed = await pool.query(
     `UPDATE run_queue q
@@ -260,6 +263,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
           JOIN runs r          ON r.id = q2.run_id
           JOIN chat_sessions s ON s.id = r.session_id
          WHERE s.user_id = $3
+           AND (s.agent_engine = 'erix' OR ($4 AND s.agent_engine = 'opencode'))
            AND r.status IN ('queued', 'running')          -- A2：cancelling/终态不可领
            AND q2.attempts < q2.max_attempts              -- 未达崩溃循环上限
            AND (q2.status = 'pending'
@@ -269,13 +273,13 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
          LIMIT 1
       )
       RETURNING q.id AS queue_id, q.run_id, q.claim_token, q.lease_until, q.attempts`,
-    [container.id, claimToken, user.id],
+    [container.id, claimToken, user.id, openCode],
   );
   const row = claimed.rows?.[0];
   if (!row) return null;
 
   const run = await pool.query(
-    `SELECT r.id, r.session_id, s.model, s.cwd
+    `SELECT r.id, r.session_id, s.model, s.cwd, s.agent_engine, r.agent_reasoning
        FROM runs r JOIN chat_sessions s ON s.id = r.session_id WHERE r.id = $1`,
     [row.run_id],
   );
@@ -324,7 +328,8 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     queueId: row.queue_id,
     claimToken: row.claim_token,
     leaseUntil: row.lease_until,
-    run: { id: runRow.id, session_id: runRow.session_id, model: runRow.model, cwd: runRow.cwd ?? null },
+    gateway, reasoningProfiles,
+    run: { id: runRow.id, session_id: runRow.session_id, model: runRow.model, cwd: runRow.cwd ?? null, agent_engine: runRow.agent_engine, agent_reasoning: runRow.agent_reasoning },
     project,
     message: { ...currentMessage, content: taskText },
     attempts: Number(row.attempts),
@@ -593,7 +598,7 @@ export function hubStats() {
 // ---------------------------------------------------------------------------
 
 export async function claimRun(pool, {
-  container, user, capacity = 1, holdMs = HOLD_MS_MAX, now = new Date(), baseDomain, log = console, signal,
+  container, user, capacity = 1, holdMs = HOLD_MS_MAX, now = new Date(), baseDomain, log = console, signal, openCode = false, gateway, reasoningProfiles,
 } = {}) {
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 64) {
     throw new InternalError(400, 'validation_failed', 'capacity 越界（1..64）', { details: { field: 'capacity' } });
@@ -602,7 +607,7 @@ export async function claimRun(pool, {
     throw new InternalError(400, 'validation_failed', `hold_ms 越界（1..${HOLD_MS_MAX}）`, { details: { field: 'hold_ms' } });
   }
 
-  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log });
+  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, openCode, gateway, reasoningProfiles });
   if (ticket) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: ticket.run.id, details: { attempt: ticket.run.attempt } }).catch(() => {});
     return ticket;
@@ -614,7 +619,7 @@ export async function claimRun(pool, {
   await waitForWakeup(user.id, deadline, signal);
   // 等待被 abort 中断（客户端断开）→ 不 tryClaim（否则 attempts+1、占租约，响应却写向死连接）。
   if (signal?.aborted) return null;
-  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log });
+  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, openCode, gateway, reasoningProfiles });
   if (retry) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: retry.run.id, details: { attempt: retry.run.attempt } }).catch(() => {});
     return retry;
@@ -767,7 +772,7 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const runRow = await client.query(`SELECT id, session_id, status FROM runs WHERE id = $1 FOR UPDATE`, [runId]);
+    const runRow = await client.query(`SELECT r.id, r.session_id, r.status, s.agent_engine FROM runs r JOIN chat_sessions s ON s.id=r.session_id WHERE r.id = $1 FOR UPDATE OF r`, [runId]);
     const r = runRow.rows?.[0];
     if (!r) throw new InternalError(404, 'run_not_found', 'run not found');
     if (isTerminal(r.status)) throw new InternalError(409, 'run_terminal', 'run already terminal');
@@ -813,20 +818,27 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
     // （`session-view.js` 的 `anchor.synthetic === true` 分支）。本路径写的恒是 `synthetic = false`。
     if (typeof finalText === 'string' && finalText.length > 0) {
       const seq = await allocSeq(client, r.session_id);
-      await client.query(
-        `INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)
-         VALUES ($1, $2, $3, 'assistant', '', false)`,
-        [r.session_id, runId, seq],
-      );
+      if (r.agent_engine === 'opencode') {
+        await client.query(
+          `INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)
+           VALUES ($1, $2, $3, 'assistant', $4, false)`,
+          [r.session_id, runId, seq, finalText],
+        );
+      } else {
+        await client.query(
+          `INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)
+           VALUES ($1, $2, $3, 'assistant', '', false)`, [r.session_id, runId, seq],
+        );
+      }
     }
 
     // 用量台账（source='erix'，一 run 一条，§9.9）。
     if (usage) {
       await client.query(
         `INSERT INTO usage_ledger (user_id, project_id, run_id, source, input_tokens, output_tokens, day)
-         VALUES ($1, (SELECT project_id FROM chat_sessions WHERE id = $2), $3, 'erix', $4, $5, (now() AT TIME ZONE 'utc')::date)
+         VALUES ($1, (SELECT project_id FROM chat_sessions WHERE id = $2), $3, $6, $4, $5, (now() AT TIME ZONE 'utc')::date)
          ON CONFLICT DO NOTHING`,
-        [user.id, r.session_id, runId, Number(usage.input_tokens ?? 0) || 0, Number(usage.output_tokens ?? 0) || 0],
+        [user.id, r.session_id, runId, Number(usage.input_tokens ?? 0) || 0, Number(usage.output_tokens ?? 0) || 0, r.agent_engine === 'opencode' ? 'opencode' : 'erix'],
       );
     }
 

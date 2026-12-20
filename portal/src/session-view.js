@@ -554,7 +554,9 @@ export function projectSessionMessages({ sessionId, anchors, userAnchors, transc
         content = userContent.get(anchorId);
       }
     } else if (anchor.role === 'assistant') {
-      if (assistantContent.has(anchor.run_id)) {
+      if (typeof anchor.engine_content === 'string') {
+        content = anchor.engine_content;
+      } else if (assistantContent.has(anchor.run_id)) {
         content = assistantContent.get(anchor.run_id);
       } else if (foldContent.has(anchor.run_id)) {
         // issue #189：该 run 没有自身助手正文 → 折叠摘要兜底顶上（兜底行为不变；折叠标记见下方透传块）。

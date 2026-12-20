@@ -49,6 +49,8 @@ export interface DirInfo {
 export interface Session {
   id: string;
   title?: string | null;
+  agent_engine?: 'erix' | 'opencode';
+  agent_reasoning?: string;
   title_source?: string | null; // issue #107：'manual'（手工改名）| 'auto'（自动标题）
   updated_at?: string;
   active_run_id?: string | null;
@@ -298,6 +300,30 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const canCreateProject = ref(false);
   const dirCwd = ref<string | null>(null); // 选中目录（页面级状态）
   const sessions = ref<Session[]>([]);
+  const openCodeAvailable = ref(false);
+  const openCodeEfforts = ref(['auto']);
+  const activeSession = ref<Session | null>(null);
+  const openCodeActive = computed(() => activeSession.value?.id === sessionId.value
+    && activeSession.value?.agent_engine === 'opencode');
+  const reasoningSaving = ref(false);
+  async function setOpenCodeReasoning(value: string) {
+    const id = sessionId.value;
+    if (!id || !openCodeActive.value || reasoningSaving.value || !openCodeEfforts.value.includes(value)) return;
+    const ctx = ctxSeq.value;
+    reasoningSaving.value = true;
+    try {
+      const result = await api<{ reasoning: string }>(`/api/sessions/${encodeURIComponent(id)}/agent-options`, {
+        method: 'PATCH', body: JSON.stringify({ reasoning: value }),
+      });
+      if (ctx === ctxSeq.value && activeSession.value?.id === id) {
+        activeSession.value.agent_reasoning = result.reasoning;
+      }
+    } catch (e) {
+      if (ctx === ctxSeq.value && sessionId.value === id) {
+        entries.value.push({ kind: 'syserr', text: e instanceof Error ? e.message : String(e) });
+      }
+    } finally { reasoningSaving.value = false; }
+  }
   const sessionId = ref<string | null>(null);
   // issue #197：当前会话的消息总数（getSession DTO 的 session.message_count，后端全量口径）。
   // null=旧后端/非详情入口无此字段 → sessionStats 回退已加载条数（messages 是分页窗口，长会话会少报）。
@@ -842,9 +868,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // 评审 LOW-3：请求序号守卫——快速 A→B 切换时，A 的迟到响应不得覆盖 B 的会话列表。
     const reqSeq = ++projectReqSeq.value;
     const qs = new URLSearchParams({ cwd: dirCwd.value! });
-    const data = await api<{ items?: Session[] }>(`/api/sessions?${qs.toString()}`);
+    const data = await api<{ items?: Session[]; opencode_available?: boolean; opencode_efforts?: string[] }>(`/api/sessions?${qs.toString()}`);
     if (reqSeq !== projectReqSeq.value) return; // 过期响应：dirCwd 已变，丢弃
     // 防御性客户端过滤：后端按 cwd 过滤为准；响应带 cwd 时二次对齐（契约差异期双保险）。
+    openCodeAvailable.value = data.opencode_available === true;
+    openCodeEfforts.value = data.opencode_efforts ?? ['auto'];
     sessions.value = (data.items ?? []).filter((s) => !s.cwd || s.cwd === dirCwd.value);
   }
 
@@ -889,6 +917,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     saveDraft();
     inputValue.value = drafts.get(id) ?? '';
     sessionId.value = id;
+    activeSession.value = null;
     pendingAttachments.value = attachmentDrafts.get(id) ?? [];
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
@@ -923,6 +952,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       return;
     }
     if (reqSeq !== sessionReqSeq.value || ctx !== ctxSeq.value) return;
+    activeSession.value = data.session ?? null;
     // #197：头部消息数的权威源——后端全量计数（非分页窗口的 messages 长度）；非法/缺失 → null 回退。
     sessionMessageCount.value = typeof data.session?.message_count === 'number'
       && Number.isFinite(data.session.message_count)
@@ -1006,14 +1036,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   /** 旧 newSess.onclick：建会话 → 列表置顶 → 打开（路由 push 由视图做）。 */
-  async function createSession(): Promise<Session | null> {
+  async function createSession(agentEngine?: 'opencode'): Promise<Session | null> {
     const ctx = ctxSeq.value;
     creatingSession.value = true;
     try {
       // issue #84 P5：project_id 退役，改传 cwd（相对形式 ~/projects/<name>，服务端校验 + mkdir）。
       const { session } = await api<{ session: Session }>('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ cwd: dirCwd.value }),
+        body: JSON.stringify({ cwd: dirCwd.value, ...(agentEngine ? { agent_engine: agentEngine } : {}) }),
       });
       if (ctx !== ctxSeq.value) return null;
       sessions.value.unshift({ ...session, active_run_id: null });
@@ -1233,6 +1263,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     canCreateProject.value = false;
     dirCwd.value = null;
     sessions.value = [];
+    openCodeAvailable.value = false;
+    openCodeEfforts.value = ['auto'];
+    activeSession.value = null;
     sessionId.value = null;
     sessionMessageCount.value = null;
     updateAvailability(); // 目录已清 ⇒ noDir=true；新账号挂载后由 initWorkspace 重算
@@ -1613,7 +1646,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     // state
-    dirs, canCreateProject, dirCwd, sessions, sessionId, noDir,
+    dirs, canCreateProject, dirCwd, sessions, sessionId, noDir, openCodeAvailable, activeSession, openCodeActive, openCodeEfforts, reasoningSaving, setOpenCodeReasoning,
     // issue #428：`sessionMessageCount` 原本只内部用（#197 消息数口径），导出只为给换账号复位钉用例
     sessionMessageCount,
     entries, renderedIds, inputValue, pendingAttachments, messageSubmitting, creatingSession,

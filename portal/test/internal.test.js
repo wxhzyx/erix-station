@@ -502,6 +502,31 @@ test('setRunState：终态收敛（finished）合成 run_end + usage_ledger + as
   assert.equal(assistant.run_id, runId);
 });
 
+test('OpenCode ticket is never claimed by an old agentd; native final text and usage persist', async () => {
+  const { pool, userId, containerId, runId } = seedClaimable();
+  pool.sessions[0].agent_engine = 'opencode';
+  pool.runs[0].agent_reasoning = 'max';
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  const opts = { container, user, capacity: 1, holdMs: 10 };
+  assert.equal(await claimRun(pool, opts), null);
+  const ticket = await claimRun(pool, { ...opts, openCode: true, gateway: 'https://internal.test',
+    reasoningProfiles: new Map([['deepseek-flash', 'deepseek-v4']]),
+  });
+  assert.equal(ticket.run.agent_engine, 'opencode');
+  assert.equal(ticket.run.model_gateway, 'https://internal.test');
+  assert.equal(ticket.run.agent_reasoning, 'max');
+  assert.deepEqual(ticket.run.model_reasoning_profiles, { 'deepseek-flash': 'deepseek-v4' });
+  const claimToken = ticket.claim_token;
+  await setRunState(pool, { container, user, runId, claimToken, body: { state: 'running' } });
+  await setRunState(pool, { container, user, runId, claimToken, body: {
+    state: 'finished', termination: { reason: 'end_turn' }, final_text: 'Text from OpenCode',
+    usage: { input_tokens: 20, output_tokens: 5 }, rounds: 1,
+  } });
+  assert.equal(pool.messages.find((m) => m.role === 'assistant')?.content, 'Text from OpenCode');
+  assert.deepEqual(pool.usage[0].slice(2), [runId, 20, 5, 'opencode']);
+});
+
 test('postEvents：seq 单调、无空洞；重复 client_event_id 幂等命中不耗 seq', async () => {
   const { pool, userId, containerId, runId } = seedClaimable();
   const container = { id: containerId, user_id: userId };

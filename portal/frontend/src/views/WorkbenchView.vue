@@ -77,8 +77,8 @@ async function onSelectSession(id: string) {
   await router.push(`/session/${encodeURIComponent(id)}`);
 }
 
-async function onNewSession() {
-  const s = await store.createSession();
+async function onNewSession(engine?: 'opencode') {
+  const s = await store.createSession(engine);
   if (s) await router.push(`/session/${encodeURIComponent(String(s.id))}`);
 }
 
@@ -272,7 +272,7 @@ function jumpToLatest() {
       >
         <SidebarPanel
           @select-session="onSelectSession"
-          @new-session="onNewSession"
+          @new-session="onNewSession()"
         />
       </aside>
       <div
@@ -309,6 +309,13 @@ function jumpToLatest() {
             </h1>
           </div>
           <div class="workspace-toolbar-actions">
+            <ElButton v-if="store.openCodeAvailable && store.dirCwd"
+              :disabled="store.creatingSession"
+              @click="onNewSession('opencode')"
+              >{{ locale === "en" ? "New OpenCode session" : "新建 OpenCode 会话" }}</ElButton>
+            <small v-if="store.openCodeActive">
+              OpenCode
+            </small>
             <ElButton
               v-if="store.dirCwd"
               text
@@ -343,7 +350,7 @@ function jumpToLatest() {
         <div class="workspace-input-region">
           <RunStatusBar v-if="store.sessionId" /><QueuedInputsBar
             v-if="store.sessionId"
-          /><ComposerBar />
+          /><ComposerBar @new-opencode="onNewSession('opencode')" />
         </div>
         <ElButton
           v-if="showToLatest"

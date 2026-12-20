@@ -22,6 +22,7 @@ import { fetchUserTextTurns } from './session-text.js';
 import { appendUserInputTurn } from './transcript-store.js';
 import { allocSeq } from './seq.js';
 import { assertAssigned, lockMemberProjects } from './managed-projects.js';
+import { canUseOpenCode, ERIX_ENGINE, OPENCODE_ENGINE } from './agent-engine.js';
 // #322：本文件**不再直接调** `chatCompletion`（手工改名走 `./title-llm.js` 的唯一生成入口）；
 // 下面三个「一次对话请求」的通用件仍在此重新导出，只为既有调用方与文档口径不受影响。
 import { chatCompletionsUrl, extractAssistantText, redactSecret } from './llm-chat.js';
@@ -102,7 +103,7 @@ export async function fetchSession(pool, sessionId, userId, { forUpdate = false,
     ? `,\n            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count`
     : '';
   const res = await pool.query(
-    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.status, s.last_seq${countCol}
+    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.agent_engine, s.agent_reasoning, s.status, s.last_seq${countCol}
        FROM chat_sessions s
       WHERE s.id = $1${lock}`,
     [sessionId],
@@ -165,7 +166,7 @@ export async function listSessions(pool, { userId, projectId, cwd, cursor, limit
   }
   params.push(n + 1);
   const res = await pool.query(
-    `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.last_seq, s.created_at, s.updated_at,
+    `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.agent_engine, s.agent_reasoning, s.last_seq, s.created_at, s.updated_at,
             (SELECT r.id FROM runs r WHERE r.session_id = s.id AND r.status IN ${ACTIVE_RUN_STATES} ORDER BY r.queued_at DESC LIMIT 1) AS active_run_id,
             -- issue #197：每会话消息数（侧栏列表展示）。口径与头部状态行同源（StreamPanel sessionStats ←
             -- getSession DTO 的 messages 长度）：= 该会话在 messages 表的全部行数，含 synthetic、
@@ -207,7 +208,10 @@ export async function createSession(pool, options) {
   finally { client.release(); }
 }
 
-async function createSessionImpl(pool, { userId, projectId, title, model, config }) {
+async function createSessionImpl(pool, { userId, projectId, title, model, agentEngine = ERIX_ENGINE, config }) {
+  if (![ERIX_ENGINE, OPENCODE_ENGINE].includes(agentEngine)) {
+    throw new SessionError('validation_failed', '不支持的 Agent 引擎', { details: { field: 'agent_engine' } });
+  }
   const cwd = validateSessionCwd(projectId);
   if (config?.managedProjects) await assertAssigned(pool, userId, cwd);
   const name = CWD_RE.exec(cwd)[1];
@@ -231,6 +235,9 @@ async function createSessionImpl(pool, { userId, projectId, title, model, config
       details: { field: 'fde_name' },
     });
   }
+  if (agentEngine === OPENCODE_ENGINE && !canUseOpenCode(config, fdeName)) {
+    throw new SessionError('forbidden', '此工位未开启 OpenCode 试用', { httpStatus: 403 });
+  }
   const userSpaceRoot = config?.userSpaceRoot;
   if (!userSpaceRoot) {
     throw new SessionError('internal', 'userSpaceRoot 未配置', { httpStatus: 500 });
@@ -245,10 +252,10 @@ async function createSessionImpl(pool, { userId, projectId, title, model, config
   // 未传 → 'auto'，等首条消息后的自动标题（session-title.js）。
   const titleSource = title === undefined ? 'auto' : 'manual';
   const res = await pool.query(
-    `INSERT INTO chat_sessions (user_id, cwd, title, model, title_source)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, user_id, project_id, cwd, title, title_source, model, status, last_seq, created_at, updated_at`,
-    [userId, cwd, title ?? '', model ?? null, titleSource],
+    `INSERT INTO chat_sessions (user_id, cwd, title, model, title_source, agent_engine)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, user_id, project_id, cwd, title, title_source, model, agent_engine, agent_reasoning, status, last_seq, created_at, updated_at`,
+    [userId, cwd, title ?? '', model ?? null, titleSource, agentEngine],
   );
   return rowToSession(res.rows[0]);
 }
@@ -277,6 +284,7 @@ export async function getSession(pool, { userId, sessionId, limit = 20, messages
       // 用户/助手正文一律由官方投影提供（契约 ④：无证据留空，不读 messages.content 兜底）。
       `SELECT id, run_id, seq, role,
               CASE WHEN synthetic THEN content END AS content,
+              ${s.agent_engine === OPENCODE_ENGINE ? "CASE WHEN role = 'assistant' THEN content END AS engine_content," : ''}
               synthetic, attachments, created_at
          FROM messages WHERE ${where} ORDER BY seq DESC LIMIT $2`,
       params,
@@ -544,6 +552,9 @@ export async function postMessage(pool, {
     await client.query('BEGIN');
     await lockMemberProjects(client, userId);
     const s = await fetchSession(client, sessionId, userId, { forUpdate: true });
+    if (s.agent_engine === OPENCODE_ENGINE && safeAttachments.length > 0) {
+      throw new SessionError('validation_failed', 'OpenCode 试用目前仅支持文本任务', { details: { field: 'attachments' } });
+    }
 
     const active = await client.query(
       `SELECT id FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} LIMIT 1`,
@@ -642,9 +653,9 @@ export async function postMessage(pool, {
     // #370：lineage。`queued_steer` / `queued_follow_up` 的 run 各带一份 maxRounds 预算，
     // 没有这个字段就没法把「队列投递产生的成本」从普通发送里分出来（拍板点 ①：先测量再调参）。
     const run = await client.query(
-      `INSERT INTO runs (id, session_id, status, trigger_kind)
-       VALUES ($1, $2, 'queued', $3) RETURNING id, status, trigger_kind`,
-      [runId, s.id, triggerKind],
+      `INSERT INTO runs (id, session_id, status, trigger_kind, agent_reasoning)
+       VALUES ($1, $2, 'queued', $3, $4) RETURNING id, status, trigger_kind`,
+      [runId, s.id, triggerKind, s.agent_reasoning ?? 'auto'],
     );
     await client.query(
       `INSERT INTO run_queue (run_id, container_id, status) VALUES ($1, $2, 'pending')`,
@@ -996,6 +1007,8 @@ function rowToSession(r) {
     title: r.title,
     title_source: r.title_source ?? 'auto', // issue #88：旧部署行由迁移 0009 回填；缺省兜底 'auto'
     model: r.model,
+    agent_engine: r.agent_engine ?? ERIX_ENGINE,
+    ...(r.agent_engine === OPENCODE_ENGINE ? { agent_reasoning: r.agent_reasoning ?? 'auto' } : {}),
     status: r.status,
     last_seq: Number(r.last_seq),
     created_at: r.created_at?.toISOString?.() ?? r.created_at,

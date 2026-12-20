@@ -37,6 +37,11 @@ import { resolveShellMaxTimeoutMs } from './lib/shell-tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(__dirname, 'worker.js');
+const OPENCODE_NODE = '/opt/opencode/bin/node';
+function openCodeNode() {
+  if (fs.existsSync(OPENCODE_NODE)) return OPENCODE_NODE;
+  return Number(process.versions.node.split('.')[0]) >= 24 ? process.execPath : null;
+}
 
 // ---------------------------------------------------------------------------
 // 配置（env §10 / deploy-contract §6.2）
@@ -416,7 +421,7 @@ async function claimOnce() {
   // 掐断（30s vs 30s 竞态 → claim 永远拿不到响应）。留 10s 缓冲。
   const holdMs = 30000;
   return internalRequest('POST', '/claim', {
-    body: { capacity: CFG.capacity, hold_ms: holdMs },
+    body: { capacity: CFG.capacity, hold_ms: holdMs, opencode: openCodeNode() !== null },
     timeoutMs: holdMs + 10000,
   });
 }
@@ -1025,7 +1030,10 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
 }
 
 function spawnWorker(ctx, runStart) {
+  const execPath = runStart.agent_engine === 'opencode' ? openCodeNode() : process.execPath;
+  if (!execPath) throw new Error('OpenCode runtime is unavailable; no erix fallback');
   const child = fork(WORKER_PATH, [], {
+    execPath,
     uid: CFG.workerUid,
     gid: CFG.workerGid,
     detached: true, // M2：独立进程组，watchdog/abort 可整组杀
@@ -1334,6 +1342,10 @@ async function handleTicket(ticket) {
     cwd,
     project: run.project?.name ?? 'default',
     model: run.model ?? null,
+    agent_engine: run.agent_engine ?? 'erix',
+    model_gateway: run.model_gateway,
+    agent_reasoning: run.agent_reasoning,
+    model_reasoning_profiles: run.model_reasoning_profiles,
     resume: ctx.resume,
     attachments: Array.isArray(run.attachments) ? run.attachments : [],
     // P3 PR③（issue #69 下行退役）：ticket 无 `history`、RUN_START 也不再透传——会话上下文

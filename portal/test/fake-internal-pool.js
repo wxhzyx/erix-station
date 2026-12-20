@@ -118,14 +118,14 @@ export class FakeInternalPool {
 
     // ---- claim（原子：同步无 await）----
     if (sql.includes('UPDATE run_queue') && sql.includes('FOR UPDATE SKIP LOCKED')) {
-      const [containerId, claimToken, userId] = params;
+      const [containerId, claimToken, userId, openCode] = params;
       const now = Date.now();
       const eligible = this.queue
         .filter((q) => {
           const r = this._run(q.run_id);
           if (!r) return false;
           const s = this._session(r.session_id);
-          if (!s || s.user_id !== userId) return false;
+          if (!s || s.user_id !== userId || s.agent_engine === 'opencode' && !openCode) return false;
           if (!['queued', 'running'].includes(r.status)) return false;
           if (q.attempts >= q.max_attempts) return false;
           const leaseExpired = q.status === 'claimed' && q.lease_until != null && q.lease_until < now;
@@ -175,6 +175,8 @@ export class FakeInternalPool {
             user_id: s?.user_id ?? null,
             project_id: s?.project_id ?? null,
             model: s?.model ?? null,
+            agent_engine: s?.agent_engine ?? 'erix',
+            agent_reasoning: r.agent_reasoning ?? 'auto',
             cwd: s?.cwd ?? null,
           },
         ],
@@ -182,10 +184,11 @@ export class FakeInternalPool {
     }
 
     // ---- finishRun：锁 run 行（SELECT id, session_id, status FROM runs WHERE id FOR UPDATE）----
-    if (sql.includes('SELECT id, session_id, status FROM runs') && sql.includes('WHERE id')) {
+    if ((sql.includes('r.session_id, r.status, s.agent_engine') && sql.includes('FOR UPDATE OF r')) ||
+        (sql.includes('SELECT id, session_id, status FROM runs') && sql.includes('WHERE id'))) {
       const runId = params[0];
       const r = this._run(runId);
-      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status }] : [] };
+      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status, agent_engine: this._session(r.session_id)?.agent_engine ?? 'erix' }] : [] };
     }
 
     // ---- assertClaimToken / heartbeat / release / events 读 run_queue 单行 ----
@@ -746,8 +749,8 @@ export class FakeInternalPool {
     // P3 PR②b B2：写侧不再把正文当参数（`content` 恒为空串字面量），故从 SQL 文本里取该字面量——
     // 测试因此能钉住「新行 content = ''」；将来若回到写正文，正则取不到而是 undefined，用例自会红。
     if (sql.includes('INSERT INTO messages')) {
-      const [sessionId, runId, seq] = params;
-      const content = sql.match(/'assistant',\s*'([^']*)'/)?.[1];
+      const [sessionId, runId, seq, engineText] = params;
+      const content = sql.includes("'assistant', $4") ? engineText : sql.match(/'assistant',\s*'([^']*)'/)?.[1];
       this.messages.push({ id: 'm' + (this.messages.length + 1), session_id: sessionId, run_id: runId, seq, role: 'assistant', content });
       return { rows: [] };
     }

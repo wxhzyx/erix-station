@@ -4,6 +4,7 @@
 // 旧路径 /api/login、/api/logout 仅 307 到新路径（不保留旧单步发 cookie 行为）。
 // cookie 语义见 docs/api/portal.md §2.5；两步登录见 §2.2/§2.3。
 
+import { allowedReasoning, canUseOpenCode, openCodeReasoningProfile } from './agent-engine.js';
 import http from 'node:http';
 import { streamChatResponse } from './chat-response.js';
 import { listRuntimePorts } from './runtime-ports.js';
@@ -1088,6 +1089,25 @@ async function routeApi(req, res, ctx, url) {
     if (req.method === 'POST') return handleCreateSession(req, res, ctx);
     if (req.method === 'GET') return handleListSessions(req, res, ctx);
   }
+  const agentOptionsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/agent-options$/);
+  if (agentOptionsMatch && req.method === 'PATCH') {
+    const logged = await requireSession(req, ctx);
+    const sid = decodeUuid(agentOptionsMatch[1]);
+    await sessions.assertSessionOwner(ctx.pool, { userId: logged.user.id, sessionId: sid });
+    if (!canUseOpenCode(ctx.config, logged.user.fde_name)) throw new HttpError(403, 'forbidden', '此工位未开启 OpenCode 试用');
+    requireJson(req);
+    const body = await readJsonBody(req, ctx.config.maxBodyBytes);
+    const profile = await openCodeReasoningProfile(ctx.pool, ctx.config, logged.user.id);
+    if (!allowedReasoning(profile).includes(body?.reasoning)) {
+      throw new HttpError(400, 'validation_failed', '当前 LiteLLM 模型未配置这个推理档位');
+    }
+    const updated = await ctx.pool.query(
+      "UPDATE chat_sessions SET agent_reasoning = $3 WHERE id = $1 AND user_id = $2 AND status = 'active' AND agent_engine = 'opencode' RETURNING agent_reasoning",
+      [sid, logged.user.id, body.reasoning],
+    );
+    if (!updated.rows?.length) throw new HttpError(404, 'not_found', 'OpenCode session not found');
+    return sendJson(res, 200, { reasoning: updated.rows[0].agent_reasoning });
+  }
   const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
   if (sessionMatch) {
     const sessionId = decodeUuid(sessionMatch[1]);
@@ -1833,7 +1853,10 @@ async function handleListSessions(req, res, ctx) {
     cursor: url.searchParams.get('cursor') || undefined,
     limit: url.searchParams.get('limit') || undefined,
   });
-  return sendJson(res, 200, result);
+  const pilot = canUseOpenCode(ctx.config, session.user.fde_name);
+  if (!pilot) return sendJson(res, 200, result);
+  const profile = await openCodeReasoningProfile(ctx.pool, ctx.config, session.user.id);
+  return sendJson(res, 200, { ...result, opencode_available: true, opencode_efforts: allowedReasoning(profile) });
 }
 
 /** P5：POST /api/sessions —— project_id 即目录名（cwd 绑定；目录不存在时服务端 mkdir）。 */
@@ -1846,6 +1869,7 @@ async function handleCreateSession(req, res, ctx) {
     projectId: body?.cwd ?? body?.project_id, // P5：cwd 为准；project_id 为过渡别名（并行 worker 契约漂移兼容，issue #84）
     title: body?.title,
     model: body?.model,
+    agentEngine: body?.agent_engine,
     config: ctx.config,
   });
   return sendJson(res, 201, { session: created });
@@ -2035,7 +2059,10 @@ async function handlePostMessage(req, res, ctx, sessionId) {
     ctx.pool,
     { userId: session.user.id, endpoint, key, requestHash: idempotency.requestHash({ content, attachments }), log: ctx.log },
     async (record) => {
-      await sessions.assertSessionOwner(ctx.pool, { userId: session.user.id, sessionId });
+      const target = await sessions.fetchSession(ctx.pool, sessionId, session.user.id);
+      if (target.agent_engine === 'opencode' && !canUseOpenCode(ctx.config, session.user.fde_name)) {
+        throw new HttpError(403, 'forbidden', '此工位未开启 OpenCode 试用');
+      }
       // issue #117：建 run 前预检该 FDE 是否已绑定可用 LiteLLM 上游（active binding +
       // 非空 virtual key + main model slot）。
       // 未配置 → 409 llm_not_configured fail-fast：不入队 run（否则 run 永久排队，等一个永远不会
@@ -3383,6 +3410,8 @@ async function handleInternal(req, res, ctx, url) {
     try {
       const ticket = await internal.claimRun(ctx.pool, {
         container, user, capacity, holdMs, baseDomain: ctx.config.baseDomain, signal: ac.signal, log: ctx.log,
+        openCode: body.opencode === true && canUseOpenCode(ctx.config, container.fde_name),
+        gateway: ctx.config.llmPublicBaseUrl, reasoningProfiles: ctx.config.openCodeReasoningProfiles,
       });
       if (!ticket) {
         res.writeHead(204);

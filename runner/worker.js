@@ -14,6 +14,7 @@
 // 早有 umask 0002，本处为防御性重设，评审 F8）。
 process.umask(0o002);
 
+import { runOpenCode } from './lib/opencode-engine.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -405,6 +406,46 @@ async function startRun(msg) {
     request: (method, args) => ipcRequest(MSG.STORE_REQUEST, { method, args }),
     runId,
   });
+
+  // Engine selection is fixed by the server-side session, not by the prompt or repository.
+  if (msg.agent_engine === 'opencode') {
+    const pulse = setInterval(() => sendIpc(process, {
+      type: MSG.LOG, run_id: runId, level: 'debug', msg: 'OpenCode worker alive',
+    }), 30_000);
+    try {
+      const result = await runOpenCode({
+        msg, store, abortSignal: abortController.signal,
+        onEvent: (type, payload) => {
+          emitEvent(type, payload);
+          if (type === 'usage' && steerArmed && !abortController.signal.aborted) {
+            steeredThisRun = true;
+            steerArmed = false;
+            abortController.abort();
+          }
+        },
+      });
+      sendIpc(process, {
+        type: MSG.RUN_FINISHED, run_id: runId, ok: true,
+        termination: result.termination, usage: result.usage, rounds: result.rounds,
+        final_text: result.finalText, title: '',
+      });
+    } catch (err) {
+      const safe = new Error(String(err?.code ?? '').startsWith('opencode_')
+        ? err.message : 'OpenCode 执行失败。检查工位运行时及 LiteLLM；没有切换外部模型。');
+      safe.code = String(err?.code ?? '').startsWith('opencode_') ? err.code : 'opencode_failed';
+      safe.usage = err?.usage;
+      safe.rounds = err?.rounds;
+      const { termination, error, usage, rounds } = buildFailureEnvelope({
+        err: safe, aborted: abortController.signal.aborted, steered: steerArmed || steeredThisRun,
+      });
+      sendIpc(process, { type: MSG.RUN_FINISHED, run_id: runId, ok: false,
+        termination, usage, rounds, final_text: '', title: '', error });
+    } finally {
+      clearInterval(pulse);
+      setTimeout(() => process.exit(0), 200);
+    }
+    return;
+  }
 
   // 1) provider（§6.3-1：config.json 占位 key + endpoint；真实 key 由 Traefik 注入）。
   const modelProvider = createJsonFileModelConfigProvider({ path: modelConfigPath });
