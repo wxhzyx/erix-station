@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, readFile, symlink, rm } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { gatewayEndpoint, restrictedModelFetch, runOpenCode, reasoningPayload, parseOpenCodeCommand } from '../lib/opencode-engine.js';
+import { gatewayEndpoint, restrictedModelFetch, runOpenCode, reasoningPayload, parseOpenCodeCommand, createOpenCodeContextReporter } from '../lib/opencode-engine.js';
 
 test('model egress permits only the assigned LiteLLM endpoint, exact method and model, and refuses redirects', async () => {
   const base = gatewayEndpoint('http://litellm.invalid:4000');
@@ -39,6 +39,30 @@ test('slash command and model-specific reasoning stay within a fixed allowlist',
   await f('https://gw.test/v1/chat/completions', {method:'POST',
     body:JSON.stringify({model:'deepseek-flash', messages:[]})});
   assert.deepEqual(body, { model: 'deepseek-flash', messages: [], reasoning_effort: 'max', thinking: {type: 'enabled'} });
+});
+
+test('context telemetry ignores accumulated usage and private prompt data, then refreshes after compaction', async () => {
+  const emitted = [];
+  let snapshot = {sessionID:'my-session', estimatedTotal:5200, window:{measured:5000,limit:128000},
+    compactionCount:0, prompt:{system:[{text:'not telemetry'}]}, cache:{session:{input:500000}}};
+  const fake = {experimental:{session:{contextUsage:async request => {
+    assert.equal(request.includeText, false);
+    return snapshot;
+  }}}};
+  const reporter = createOpenCodeContextReporter(fake, 'my-session', 131072, (name,payload) => emitted.push([name,payload]));
+  await reporter.sample(true);
+  await reporter.sample(true);
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(emitted[0], ['context_usage',{source:'estimated',used_tokens:5200,limit_tokens:128000,compactions:0}]);
+  reporter.pending();
+  assert.equal(emitted.at(-1)[1].used_tokens,null);
+  snapshot = { ...snapshot, sessionID:'other-session', estimatedTotal:99 };
+  await reporter.sample(true);
+  assert.equal(emitted.at(-1)[1].source,'pending');
+  snapshot = { ...snapshot, sessionID:'my-session', estimatedTotal:1700, compactionCount:1 };
+  await reporter.sample(true);
+  assert.deepEqual(emitted.at(-1)[1],{source:'estimated',used_tokens:1700,limit_tokens:128000,compactions:1});
+  reporter.stop();
 });
 
 function mockStream(model, { text, call, usage = { prompt_tokens: 12, completion_tokens: 3 } }) {
@@ -116,6 +140,7 @@ test('embedded OpenCode uses mocked LiteLLM, retains a second turn, rejects out-
     assert.equal(first.finalText, 'First answer');
     assert.deepEqual(first.usage, { input_tokens: 36, output_tokens: 9 });
     assert.ok(e.some(([kind]) => kind === 'assistant_delta'));
+    assert.ok(e.some(([kind,d]) => kind === 'context_usage' && d.source === 'estimated' && d.used_tokens > 0));
     assert.ok(e.some(([kind]) => kind === 'tool_result'));
     assert.equal((await run(msg)).finalText, 'First answer');
     assert.equal(seen.length, 3, 'completed retries only read the stored terminal result');
@@ -123,6 +148,7 @@ test('embedded OpenCode uses mocked LiteLLM, retains a second turn, rejects out-
     assert.equal(seen.length, 4);
     const compact = await run({ ...msg, run_id: 'three', task: '/compact' });
     assert.match(compact.finalText, /已压缩/);
+    assert.ok(e.some(([kind,d]) => kind === 'context_usage' && d.compactions === 1 && d.used_tokens > 0));
     assert.ok(seen.length >= 5);
     const afterCompact = seen.length;
     marker.openCode = { ...marker.openCode, phase: 'started' };

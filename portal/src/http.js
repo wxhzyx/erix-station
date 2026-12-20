@@ -4,6 +4,7 @@
 // 旧路径 /api/login、/api/logout 仅 307 到新路径（不保留旧单步发 cookie 行为）。
 // cookie 语义见 docs/api/portal.md §2.5；两步登录见 §2.2/§2.3。
 
+import { latestSessionContext } from './session-context.js';
 import { allowedReasoning, canUseOpenCode, openCodeReasoningProfile } from './agent-engine.js';
 import http from 'node:http';
 import { streamChatResponse } from './chat-response.js';
@@ -1890,6 +1891,12 @@ async function handleGetSession(req, res, ctx, sessionId) {
   try {
     result.session.queued_messages = await queuedInputs.snapshotQueuedInputs(ctx.pool, sessionId);
   } catch { result.session.queued_messages = { steering: [], follow_up: [] }; }
+  // The detail route already authorized the session. Never infer current context
+  // from accumulated usage, historical messages, or another session.
+  try {
+    const snapshot = await latestSessionContext(ctx.pool, sessionId);
+    if (snapshot !== null) result.session.context_usage = snapshot;
+  } catch { /* Optional observability must not make the conversation unavailable. */ }
   return sendJson(res, 200, result);
 }
 

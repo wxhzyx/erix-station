@@ -32,6 +32,7 @@ import {
 } from "../lib/runMomentum";
 import { formatDuration } from "../lib/toolSummary";
 
+const props = withDefaults(defineProps<{ showContext?: boolean }>(), { showContext: true });
 const { t } = useI18n();
 const store = useWorkbenchStore();
 const { view } = useRunMomentum(store.momentum);
@@ -198,7 +199,7 @@ const segments = computed<Array<{ text: string; title?: string }>>(() => {
     const phase = phaseSegment.value;
     if (phase !== null) parts.push(phase);
     const context = contextSegment.value;
-    if (context !== null) parts.push(context);
+    if (props.showContext && context !== null) parts.push(context);
     const roundUsage = roundUsageSegment.value;
     if (roundUsage !== null) parts.push(roundUsage);
     const runUsage = runUsageSegment.value;

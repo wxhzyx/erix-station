@@ -916,6 +916,14 @@ async function startRun(msg) {
           sendIpc(process, { type: MSG.LOG, run_id: runId, level: notice.level, msg: notice.msg });
         }
         emitEvent(event.type, loopEventPayload(event, { contextWindow: engineModelMetadata?.context_window }));
+        if (event.type === 'usage' && Number.isSafeInteger(event.usage?.input_tokens) && event.usage.input_tokens > 0) {
+          emitEvent('context_usage', { source: 'measured_prompt', used_tokens: event.usage.input_tokens,
+            limit_tokens: engineModelMetadata?.context_window ?? null });
+        } else if (event.type === 'compaction') {
+          // The last measured prompt refers to the pre-compaction context.
+          emitEvent('context_usage', { source: 'pending', used_tokens: null,
+            limit_tokens: engineModelMetadata?.context_window ?? null });
+        }
       },
       onDelta: (chunk) => {
         if (typeof chunk === 'string' && chunk.length > 0) emitEvent('assistant_delta', { text: chunk });

@@ -6,6 +6,7 @@
 // 本模块只含「纯逻辑 + DB 操作 + 进程内 SSE/长轮询 hub」，不直接读写 HTTP 响应头；
 // http.js 负责路由/鉴权头解析/响应序列化（SSE 头与事件写入的薄封装由本模块导出）。
 
+import { normalizeContext } from './session-context.js';
 import crypto from 'node:crypto';
 import { hashToken, audit } from './auth.js';
 import { purgeExpired } from './idempotency.js';
@@ -937,18 +938,19 @@ export async function postEvents(pool, { container, user, runId, claimToken, bod
       const dup = await client.query(`SELECT 1 FROM run_events WHERE run_id = $1 AND client_event_id = $2`, [runId, ev.client_event_id]);
       if (dup.rows.length > 0) continue;
       const seq = await allocSeq(client, r.session_id);
+      const payload = ev.type === 'context_usage' ? normalizeContext(ev.payload) : ev.payload;
       const ins = await client.query(
         `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
          VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
          ON CONFLICT (run_id, client_event_id) DO NOTHING
          RETURNING id`,
-        [runId, r.session_id, seq, ev.client_event_id, ev.type, JSON.stringify(ev.payload), ev.ts ?? null],
+        [runId, r.session_id, seq, ev.client_event_id, ev.type, JSON.stringify(payload), ev.ts ?? null],
       );
       if (ins.rows.length > 0) {
         stored += 1;
         committedEvents.push({
           seq, ts: (ev.ts ?? new Date().toISOString()),
-          run_id: runId, type: ev.type, payload: ev.payload ?? {},
+          run_id: runId, type: ev.type, payload: payload ?? {},
         });
         if (seqFirst === null) seqFirst = seq;
         seqLast = seq;

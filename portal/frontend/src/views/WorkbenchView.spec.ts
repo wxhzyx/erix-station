@@ -397,6 +397,8 @@ describe('状态条落点：独立输入区域', () => {
     expect(input.findComponent({ name: 'ComposerBar' }).exists()).toBe(true);
     const kids = Array.from(input.element.children);
     expect(kids[0].className).toContain('run-status-bar');
+    expect(kids[1].className).toContain('session-context-meter');
+    expect(input.get('[data-test="session-context-meter"]').text()).toContain('待统计');
     expect(kids[kids.length - 1].className).toContain('work-input-area');
   });
   it('未选中会话时没有状态条，输入区域仍存在', async () => {

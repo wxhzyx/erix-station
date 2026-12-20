@@ -21,6 +21,7 @@ import SidebarPanel from "../components/SidebarPanel.vue";
 import StreamPanel from "../components/StreamPanel.vue";
 // issue #282：输入框上方常驻动量状态条（run 级量化信号；消息级时刻在 StreamPanel 里）。
 import RunStatusBar from "../components/RunStatusBar.vue";
+import SessionContextMeter from "../components/SessionContextMeter.vue";
 import ComposerBar from "../components/ComposerBar.vue";
 import QueuedInputsBar from "../components/QueuedInputsBar.vue";
 import SessionPickerModal from "../components/SessionPickerModal.vue";
@@ -348,7 +349,9 @@ function jumpToLatest() {
           <div class="workspace-transcript"><StreamPanel /></div>
         </div>
         <div class="workspace-input-region">
-          <RunStatusBar v-if="store.sessionId" /><QueuedInputsBar
+          <RunStatusBar v-if="store.sessionId" :show-context="false" />
+          <SessionContextMeter v-if="store.sessionId" :usage="store.sessionContext" />
+          <QueuedInputsBar
             v-if="store.sessionId"
           /><ComposerBar @new-opencode="onNewSession('opencode')" />
         </div>

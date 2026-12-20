@@ -31,7 +31,7 @@ const t = i18n.global.t;
 // 引擎承诺面（`LoopEvent` 联合类型）与本数组的对账**不再靠手抄清单**：`portal/test/event-surface-contract.test.js`
 // 从**已安装引擎源码**里解析那个联合类型（19 类，0.29.0），逐类要求「订得到」，并要求「进回放 / 显式豁免（写理由）」二选一。
 export const EVENT_TYPES = [
-  'round_start', 'round_end', 'attempt', 'attempt_killed', 'recovering', 'recovered', 'usage',
+  'round_start', 'round_end', 'attempt', 'attempt_killed', 'recovering', 'recovered', 'usage', 'context_usage',
   'tool_use', 'tool_result', 'assistant_delta', 'reasoning_delta',
   // issue #288（缺陷 C）：崩溃恢复时挂起工具**没被重放**（引擎 additive LoopEvent，仅
   // `replayPolicy: 'per-tool-declaration'` 下会发）。**实时具名监听**这一半：本数组是
@@ -907,7 +907,8 @@ export function useEventStream(hooks: EventStreamHooks) {
       case 'forced_final':
         hooks.onSep(t('stream.event.forcedFinal', { round: d.round, reason: d.reason ?? '' }));
         return;
-      case 'usage': return;
+      case 'usage':
+      case 'context_usage': return;
       case 'run_end': {
         // issue #89 红线：历史回放的 run_end 一律短路——绝不驱动运行态状态机
         // （防误关当前 run 的停止按钮/误拉刷新）。实时路径保留「仅当前 run」守卫。

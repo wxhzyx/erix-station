@@ -9,6 +9,7 @@
 // 路由不在本 store 内：深链/回退由 WorkbenchView 监听路由参数驱动（#/session/<id> 迁入
 // vue-router，见 M3）；store 通过 onClearRoute 钩子请视图清路由（等价旧 clearRoute()）。
 // SSE 协议状态在 useEventStream composable 内（M1）。
+import { newestSessionContext, type SessionContext } from '../lib/sessionContext';
 import { defineStore } from 'pinia';
 import type { WorkAttachment } from '../lib/workAttachments';
 import { computed, ref, watch } from 'vue';
@@ -51,6 +52,7 @@ export interface Session {
   title?: string | null;
   agent_engine?: 'erix' | 'opencode';
   agent_reasoning?: string;
+  context_usage?: SessionContext;
   title_source?: string | null; // issue #107：'manual'（手工改名）| 'auto'（自动标题）
   updated_at?: string;
   active_run_id?: string | null;
@@ -325,6 +327,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     } finally { reasoningSaving.value = false; }
   }
   const sessionId = ref<string | null>(null);
+  const sessionContext = ref<SessionContext | null>(null);
+  watch(sessionId, () => { sessionContext.value = null; }, { flush: 'sync' });
   // issue #197：当前会话的消息总数（getSession DTO 的 session.message_count，后端全量口径）。
   // null=旧后端/非详情入口无此字段 → sessionStats 回退已加载条数（messages 是分页窗口，长会话会少报）。
   const sessionMessageCount = ref<number | null>(null);
@@ -411,7 +415,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     onToolCardCreated: (callId) => entries.value.push({ kind: 'tool', callId }),
     // issue #282：唯一的事件入口——动量状态机在 dispatch 的**每一帧**都被喂（含 usage/round_end 这些
     // 「接收但不展示」的类型）；history=true 的帧由状态机自己短路（历史回放不驱动运行态）。
-    onEvent: (type, d, history) => momentum.ingest(type, d, history),
+    onEvent: (type, d, history) => {
+      momentum.ingest(type, d, history);
+      if (type === 'context_usage' && !history && es.esSessionId.value === sessionId.value) {
+        sessionContext.value = newestSessionContext(sessionContext.value, d);
+      }
+    },
     onConnected: (id) => { void reconcileActiveRun(id); },
     onCurrentRunEnd: (d) => {
       removeDeltaEntry(); // 旧版 run_end 移除流式增量 DOM（终稿由 refreshSession 回写，防双份）
@@ -953,6 +962,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
     if (reqSeq !== sessionReqSeq.value || ctx !== ctxSeq.value) return;
     activeSession.value = data.session ?? null;
+    sessionContext.value = newestSessionContext(sessionContext.value, data.session?.context_usage);
     // #197：头部消息数的权威源——后端全量计数（非分页窗口的 messages 长度）；非法/缺失 → null 回退。
     sessionMessageCount.value = typeof data.session?.message_count === 'number'
       && Number.isFinite(data.session.message_count)
@@ -1646,7 +1656,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     // state
-    dirs, canCreateProject, dirCwd, sessions, sessionId, noDir, openCodeAvailable, activeSession, openCodeActive, openCodeEfforts, reasoningSaving, setOpenCodeReasoning,
+    dirs, canCreateProject, dirCwd, sessions, sessionId, sessionContext, noDir, openCodeAvailable, activeSession, openCodeActive, openCodeEfforts, reasoningSaving, setOpenCodeReasoning,
     // issue #428：`sessionMessageCount` 原本只内部用（#197 消息数口径），导出只为给换账号复位钉用例
     sessionMessageCount,
     entries, renderedIds, inputValue, pendingAttachments, messageSubmitting, creatingSession,

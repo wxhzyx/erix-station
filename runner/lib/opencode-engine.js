@@ -8,7 +8,7 @@ const eventTypes = [
   'session.step.started', 'session.step.ended', 'session.text.delta', 'session.text.ended',
   'session.reasoning.delta', 'session.tool.input.started', 'session.tool.called',
   'session.tool.success', 'session.tool.failed', 'permission.asked',
-  'session.compaction.ended', 'session.compaction.failed', 'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted',
+  'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed', 'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted',
 ];
 
 function failure(message, code = 'opencode_failed') {
@@ -197,9 +197,71 @@ async function nativeHome(notesDir, sessionId) {
 
 function safeToken(n) { return Number.isSafeInteger(n) && n > 0 ? n : 0; }
 
+export function createOpenCodeContextReporter(host, sessionId, contextWindow, emit) {
+  let inFlight;
+  let stopped = false;
+  let lastAt = -Infinity;
+  let lastPayload;
+  let epoch = 0;
+  let timer;
+  function publish(value) {
+    const key = JSON.stringify(value);
+    if (key === lastPayload || stopped) return;
+    lastPayload = key;
+    emit('context_usage', value);
+  }
+  function pending() {
+    epoch++;
+    publish({ source: 'pending', used_tokens: null, limit_tokens: contextWindow || null });
+  }
+  async function sample(force = false) {
+    if (inFlight) {
+      if (!force) return inFlight;
+      await inFlight;
+      return sample(true);
+    }
+    if (stopped || !force && Date.now() - lastAt < 4_000) return;
+    lastAt = Date.now();
+    const startedEpoch = epoch;
+    const request = (async () => {
+      try {
+        const snapshot = await host.experimental.session.contextUsage(
+          { sessionID: sessionId, topItems: 1, includeText: false },
+          { signal: AbortSignal.timeout(1700) },
+        );
+        if (snapshot?.sessionID !== sessionId || epoch !== startedEpoch) return;
+        const raw = snapshot.estimatedTotal;
+        const used = Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+        publish({
+          source: used === null ? 'pending' : 'estimated',
+          used_tokens: used,
+          limit_tokens: safeToken(snapshot.window?.limit) || contextWindow || null,
+          compactions: safeToken(snapshot.compactionCount),
+        });
+      } catch {
+        // A metrics timeout may not interrupt a turn or claim zero usage.
+      }
+    })();
+    inFlight = request;
+    try { await request; } finally { if (inFlight === request) inFlight = null; }
+  }
+  return {
+    start() {
+      if (timer) return;
+      void sample(true);
+      timer = setInterval(() => void sample(), 4_000);
+      timer.unref?.();
+    },
+    sample,
+    pending,
+    stop() { stopped = true; clearInterval(timer); },
+  };
+}
+
 async function runNativeTurn(host, id, { command, signal, onEvent, contextWindow }) {
   signal.throwIfAborted();
   const stream = new AbortController();
+  const context = createOpenCodeContextReporter(host, id, contextWindow, onEvent);
   const states = new Map();
   const tools = new Map();
   const usage = { input_tokens: 0, output_tokens: 0 };
@@ -231,6 +293,7 @@ async function runNativeTurn(host, id, { command, signal, onEvent, contextWindow
             const single = { input_tokens: safeToken(d.tokens?.input), output_tokens: safeToken(d.tokens?.output) };
             usage.input_tokens += single.input_tokens; usage.output_tokens += single.output_tokens;
             onEvent('usage', { usage: single, round: rounds, context_window: contextWindow });
+            void context.sample();
             break;
           }
           case 'session.text.delta': onEvent('assistant_delta', { text: d.delta }); break;
@@ -250,9 +313,11 @@ async function runNativeTurn(host, id, { command, signal, onEvent, contextWindow
             // Never grant OpenCode permission outside Station's existing review workflow.
             await host.sessions.interrupt({ sessionID: id }, { signal: AbortSignal.timeout(2000) }).catch(() => {});
             throw failure('OpenCode 试用不允许这项工具权限');
+          case 'session.compaction.started': context.pending(); break;
           case 'session.compaction.ended':
           case 'session.compaction.failed': {
             if (d.reason === 'manual') compacted = event.type.endsWith('ended');
+            void context.sample(true);
             const single = { input_tokens: safeToken(d.tokens?.input), output_tokens: safeToken(d.tokens?.output) };
             usage.input_tokens += single.input_tokens; usage.output_tokens += single.output_tokens;
             onEvent('usage', { usage: single, round: rounds, context_window: contextWindow });
@@ -283,7 +348,9 @@ async function runNativeTurn(host, id, { command, signal, onEvent, contextWindow
     } else {
       await host.sessions.prompt({ sessionID: id, text: command.text, delivery: 'queue' }, { signal });
     }
+    context.start();
     await Promise.race([receive, abort]);
+    await context.sample(true);
     if (terminal !== 'session.execution.succeeded' || ['error', 'content-filter'].includes(lastFinish)) {
       throw failure('OpenCode 未完成；请检查工位配置或 LiteLLM，未切换到其他模型');
     }
@@ -296,6 +363,7 @@ async function runNativeTurn(host, id, { command, signal, onEvent, contextWindow
     error.rounds = rounds;
     throw error;
   } finally {
+    context.stop();
     stream.abort();
     signal.removeEventListener('abort', onAbort);
     await receive.catch(() => {});
